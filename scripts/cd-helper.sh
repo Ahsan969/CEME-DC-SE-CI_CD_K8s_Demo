@@ -203,6 +203,36 @@ EOF
     DURATION="${DEMO_DURATION:-15}"
     rm -f /tmp/stop-demo
 
+    # Ensure background proxies, ttyd, and Cloudflare tunnels remain alive inside this step
+    if ! pgrep -f "kubectl port-forward svc/calculator-service" >/dev/null 2>&1; then
+      nohup kubectl port-forward svc/calculator-service 8080:80 -n ci-cd-demo </dev/null > /tmp/pf_k8s.log 2>&1 &
+    fi
+    if ! pgrep -f "kubectl proxy --port=46723" >/dev/null 2>&1; then
+      nohup kubectl proxy --port=46723 --address=0.0.0.0 --accept-hosts='^.*$' </dev/null > /tmp/k8s_proxy.log 2>&1 &
+    fi
+    if [ -x /tmp/ttyd ] && ! pgrep -f "/tmp/ttyd" >/dev/null 2>&1; then
+      nohup /tmp/ttyd -P 20 -p 7681 -W -c "admin:admin12345678" bash -l </dev/null > /tmp/ttyd.log 2>&1 &
+    fi
+    sleep 2
+
+    CF_COUNT=$(pgrep -fc "/tmp/cloudflared tunnel" 2>/dev/null || echo 0)
+    if [ "$CF_COUNT" -lt 4 ]; then
+      pkill -f "/tmp/cloudflared tunnel" 2>/dev/null || true
+      sleep 1
+      start_tunnel 3000 /tmp/t_docker.log DOCKER_URL || true
+      sleep 1
+      start_tunnel 9000 /tmp/t_portainer.log PORTAINER_URL || true
+      sleep 1
+      start_tunnel 8080 /tmp/t_k8s.log K8S_URL || true
+      sleep 1
+      start_tunnel 46723 /tmp/t_dash.log DASH_URL || true
+      if [ -x /tmp/ttyd ]; then
+        sleep 1
+        start_tunnel 7681 /tmp/t_term.log TERMINAL_URL || true
+      fi
+      sleep 5
+    fi
+
     echo "======================================================="
     echo "🌐 LIVE DEMO ENDPOINTS (active while this step runs)"
     echo "======================================================="
