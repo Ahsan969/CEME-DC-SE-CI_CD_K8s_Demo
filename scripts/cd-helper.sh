@@ -22,13 +22,19 @@ start_tunnel() {
   local url=""
   local pid=""
   printf -v "$out_var" '%s' ""
-  for _ in 1 2 3; do
+  for _ in 1 2; do
     rm -f "$log_file"
-    nohup /tmp/cloudflared tunnel --protocol http2 --url "http://127.0.0.1:${port}" </dev/null > "$log_file" 2>&1 &
+    nohup /tmp/cloudflared tunnel --url "http://127.0.0.1:${port}" </dev/null > "$log_file" 2>&1 &
     pid=$!
+    local registered=""
     for _ in $(seq 1 15); do
-      url=$(grep -o 'https://[-a-zA-Z0-9]*\.trycloudflare\.com' "$log_file" | grep -v 'api\.trycloudflare\.com' | head -n 1 || true)
-      if [ -n "$url" ]; then
+      if [ -z "$url" ]; then
+        url=$(grep -o 'https://[-a-zA-Z0-9]*\.trycloudflare\.com' "$log_file" | grep -v 'api\.trycloudflare\.com' | head -n 1 || true)
+      fi
+      if grep -q "Registered tunnel connection" "$log_file" 2>/dev/null; then
+        registered="1"
+      fi
+      if [ -n "$url" ] && [ -n "$registered" ]; then
         printf -v "$out_var" '%s' "$url"
         return 0
       fi
@@ -38,8 +44,26 @@ start_tunnel() {
       sleep 1
     done
     kill "$pid" 2>/dev/null || true
-    sleep 3
+    url=""
+    sleep 2
   done
+
+  # Fallback to localhost.run SSH tunnel if cloudflared failed to register
+  rm -f "$log_file"
+  nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R "80:127.0.0.1:${port}" nokey@localhost.run </dev/null > "$log_file" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 15); do
+    url=$(grep -o 'https://[-a-zA-Z0-9]*\.lhr\.life' "$log_file" | head -n 1 || true)
+    if [ -n "$url" ]; then
+      printf -v "$out_var" '%s' "$url"
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  kill "$pid" 2>/dev/null || true
   return 1
 }
 
@@ -215,9 +239,21 @@ EOF
     fi
     sleep 2
 
-    CF_COUNT=$(pgrep -fc "/tmp/cloudflared tunnel" 2>/dev/null || echo 0)
+    CF_COUNT=$(pgrep -fc "cloudflared tunnel|localhost\.run" 2>/dev/null || echo 0)
+    NEED_RESTART=0
     if [ "$CF_COUNT" -lt 4 ]; then
-      pkill -f "/tmp/cloudflared tunnel" 2>/dev/null || true
+      NEED_RESTART=1
+    elif [ -n "${DOCKER_URL:-}" ]; then
+      HOST=$(echo "$DOCKER_URL" | sed -E 's|https?://([^/]+).*|\1|')
+      if ! getent hosts "$HOST" >/dev/null 2>&1; then
+        NEED_RESTART=1
+      fi
+    else
+      NEED_RESTART=1
+    fi
+    if [ "$NEED_RESTART" -eq 1 ]; then
+      pkill -f "cloudflared tunnel" 2>/dev/null || true
+      pkill -f "localhost\.run" 2>/dev/null || true
       sleep 1
       start_tunnel 3000 /tmp/t_docker.log DOCKER_URL || true
       sleep 1
